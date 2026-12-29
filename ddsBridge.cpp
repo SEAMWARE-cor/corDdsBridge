@@ -1695,6 +1695,21 @@ static void goalEvent(const DdsGoal& goal, bool final, const char* subAttrName, 
 
 // -----------------------------------------------------------------------------
 //
+// goalStateSet - where the goal stands now. One that has ended stays as it ended
+//
+// Feedback, the statuses and the reply to a cancel each travel on a topic of their own, and what was sent before the end may
+// come after it. The event is reported all the same; the state it carries is the goal's.
+//
+static void goalStateSet(DdsGoal& goal, int state)
+{
+    if (goal.terminalSeen == false)
+        goal.state = state;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // goalForget - the goal has had its final event. Caller holds goalMutex.
 //
 static void goalForget(const std::string& text)
@@ -1770,7 +1785,7 @@ static void goalDeliver(const Upcall& upcall)
 
     if (upcall.kind == UpcallGoalFeedback)
     {
-        goal.state = BridgeGoalExecuting;
+        goalStateSet(goal, (goal.state < BridgeGoalExecuting) ? BridgeGoalExecuting : goal.state);
         goalEvent(goal, false, DDS_ACTION_FEEDBACK, body, upcall.publishTime, metaText);
         return;
     }
@@ -1807,8 +1822,8 @@ static void goalDeliver(const Upcall& upcall)
 
         if ((StatusCode) upcall.statusCode == StatusCode::CANCELED)
         {
-            goal.state = BridgeGoalCanceling;
-            code       = "canceling";
+            goalStateSet(goal, BridgeGoalCanceling);
+            code = "canceling";
         }
 
         std::string json = statusJson(code, upcall.statusMessage);
@@ -1816,10 +1831,11 @@ static void goalDeliver(const Upcall& upcall)
         return;
     }
 
-    goal.state = goalState(upcall.statusCode, goal.state);
-
+    int         state    = goalState(upcall.statusCode, goal.state);
     std::string json     = statusJson(statusName(upcall.statusCode), upcall.statusMessage);
-    bool        terminal = BRIDGE_GOAL_TERMINAL(goal.state);
+    bool        terminal = BRIDGE_GOAL_TERMINAL(state);
+
+    goalStateSet(goal, state);
 
     if (terminal == false)
     {
