@@ -1750,3 +1750,181 @@ COR_TEST(noMemoryForTheInventory)
     COR_CHECK(err.compare(0, 15, "out of memory (") == 0);
     bridgeDown();
 }
+
+
+
+// -----------------------------------------------------------------------------
+//
+// What a DDS participant, or a request, can send to do harm
+//
+
+//
+// The name of a type is the participant's to choose: no file is written, or read, outside the types directory
+//
+COR_TEST(aTypeNamedAsAPath)
+{
+    typesUp();
+    typeSay("../outside", "abc");
+    typeSay("T/../../outside", "abc");
+    typeSay((dir + "/outside").c_str(), "abc");
+    COR_CHECK(std::filesystem::exists(dir + "/outside.bin") == false);
+    COR_CHECK_INT(filesIn(dir + "/types"), 0);
+    COR_CHECK_STR(typeBytes("../outside").c_str(), "abc");           // in memory it is a name like any other
+
+    fileWrite(dir + "/secret.bin", "secret");
+    COR_CHECK_STR(typeBytes("../secret").c_str(), "none");
+    bridgeDown();
+}
+
+//
+// The Enabler throws on a payload that its JSON library refuses
+//
+COR_TEST(anEnablerThatThrows)
+{
+    servicesUp();
+    COR_CHECK_INT(driver.serverIface()->serviceServe("add", answer), BRIDGE_OK);
+    COR_CHECK_INT(driver.actionGoalSend("fib", "{}", 9), BRIDGE_OK);
+    fakeOnSend = [] { throw std::runtime_error("invalid UTF-8 byte"); };
+
+    COR_CHECK_INT(driver.publish("rt/a", "{}"), BRIDGE_ERR);
+    COR_CHECK_INT(driver.serviceInvoke("add", "{}"), BRIDGE_ERR);
+    COR_CHECK_INT(driver.serviceInvokeTracked("add", "{}", 5), BRIDGE_ERR);
+    COR_CHECK_INT(driver.actionGoalSend("fib", "{}", 10), BRIDGE_ERR);
+    COR_CHECK_INT(driver.actionGoalCancel("fib", 9), BRIDGE_ERR);
+    COR_CHECK_INT(driver.actionGoalCancel("fib", 10), BRIDGE_NOT_FOUND);
+    COR_CHECK(driver.serverIface()->serviceReply("add", 1, "{}") != BRIDGE_OK);
+    COR_CHECK(driver.serverIface()->serviceServe("other", answer) != BRIDGE_OK);
+    COR_CHECK_INT(driver.serverIface()->serviceUnserve("add"), BRIDGE_OK);
+
+    fakeOnSend = nullptr;
+    COR_CHECK_INT(driver.serviceInvoke("add", "{}"), BRIDGE_OK);
+    bridgeDown();
+}
+
+//
+// 64 MiB wait for the broker, however few samples that is: one with the broker, four in the queue, the sixth waits
+//
+COR_TEST(bigSamplesFillTheQueue)
+{
+    static std::atomic<int> delivered{0};
+    static std::atomic<int> added{0};
+
+    testBroker.sampleIn = [](const char*, const char*, const char*, int64_t)
+    {
+        gate.wait();
+        ++delivered;
+        return BRIDGE_OK;
+    };
+    up();
+
+    std::thread enablerThread([]
+    {
+        std::string json(16 * 1024 * 1024, '1');
+
+        for (int ix = 0; ix < 8; ix++)
+        {
+            fakeCallbacks.dds.data_notification("rt/a", json.c_str(), 1);
+            ++added;
+            if (ix == 0)
+                gate.someoneWaits();
+        }
+    });
+
+    COR_CHECK(await([] { return added == 5; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    COR_CHECK_INT(added, 5);
+    gate.release();
+    enablerThread.join();
+    COR_CHECK(await([] { return delivered == 8; }));
+    bridgeDown();
+}
+
+//
+// queueFill - the broker keeps the first sample, and the queue behind it is full: <first>, then samples
+//
+static void queueFill(std::function<void()> first)
+{
+    testBroker.sampleMetaIn = [](const char*, const char*, const char*, const char*, int64_t)
+    {
+        gate.wait();
+        return BRIDGE_OK;
+    };
+    sample("rt/a", "1", 1);
+    COR_CHECK(gate.someoneWaits());
+    first();
+    for (int ix = 1; ix < 10000; ix++)
+        fakeCallbacks.dds.data_notification("rt/a", "1", 1);
+}
+
+//
+// A request sends while the queue is full: the Enabler's thread has the Enabler's lock and waits for room, the request has
+// the lock of the goals (or of the requests) and waits for the Enabler's, the delivery thread waits for the request's
+//
+static void sendWithAFullQueue(std::function<void()> first, std::function<int()> send)
+{
+    static std::atomic<bool> locked;
+    static std::atomic<bool> sending;
+    static std::atomic<int>  sent;
+
+    locked  = false;
+    sending = false;
+    sent    = -1000;
+    queueFill(first);
+
+    std::thread enablerThread([]
+    {
+        std::lock_guard<std::recursive_mutex> guard(fakeMutex);
+
+        locked = true;
+        await([] { return sending.load(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));      // the request is at the lock
+        for (int ix = 0; ix < 5; ix++)
+            fakeCallbacks.dds.data_notification("rt/a", "1", 1);
+    });
+    COR_CHECK(await([] { return locked.load(); }));
+
+    std::thread requester([send]
+    {
+        sending = true;
+        sent    = send();
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    gate.release();
+    COR_CHECK(await([] { return sent != -1000; }));
+    COR_CHECK_INT(sent, BRIDGE_OK);
+    enablerThread.join();
+    requester.join();
+}
+
+COR_TEST(aGoalIsSentWhileTheQueueIsFull)
+{
+    goalUp();
+    sendWithAFullQueue([] { feedback("1", 1); }, [] { return driver.actionGoalSend("fib", "{}", 10); });
+    bridgeDown();
+}
+
+COR_TEST(aRequestIsSentWhileTheQueueIsFull)
+{
+    servicesUp();
+    sendWithAFullQueue([] { fakeCallbacks.service.service_reply_notification("add", "{}", 77, 1); },
+                       [] { return driver.serviceInvoke("add", "{}"); });
+    bridgeDown();
+}
+
+//
+// A Channel is added while the queue is full: the broker does that from inside a report too, on the thread that empties the queue
+//
+COR_TEST(aServiceIsCarriedWhileTheQueueIsFull)
+{
+    static std::atomic<int> added{-1000};
+
+    servicesUp();
+    fakeCallbacks.service.service_notification("add", serviceInfo("Add_Request_", "Add_Response_"));
+    queueFill([] { fakeCallbacks.dds.data_notification("rt/a", "1", 1); });
+    std::thread broker([] { added = driver.channelAdd("add", BridgeChannelService, BridgeDirectionOut); });
+    COR_CHECK(await([] { return added == BRIDGE_OK; }));
+    gate.release();
+    broker.join();
+    bridgeDown();
+}
