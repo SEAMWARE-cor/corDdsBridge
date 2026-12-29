@@ -2533,6 +2533,28 @@ int channelDel(const char* endpoint)
 
 // -----------------------------------------------------------------------------
 //
+// enablerCall - a call into the Enabler that sends; what it throws is a false
+//
+// The Enabler parses and prints a goal with nlohmann::json and does not catch what that throws - on a text that is not
+// UTF-8, for one. Here it would end the broker.
+//
+template <class Call> static bool enablerCall(const char* endpoint, Call call)
+{
+    try
+    {
+        return call();
+    }
+    catch (const std::exception& e)
+    {
+        COR_W("dds: the DDS Enabler failed on '%s': %s", endpoint, e.what());
+        return false;
+    }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // publish -
 //
 // Called on a BROKER thread, inside the request that changed the attribute, so
@@ -2551,7 +2573,7 @@ int publish(const char* endpoint, const char* json)
     //
     // std::string, right here, is the reason this file is C++.
     //
-    if (enablerP->publish(endpoint, json) == true)
+    if (enablerCall(endpoint, [&] { return enablerP->publish(endpoint, json); }) == true)
         return BRIDGE_OK;
 
     //
@@ -2615,7 +2637,7 @@ int serviceInvoke(const char* endpoint, const char* json)
     std::lock_guard<std::recursive_mutex> guard(trackedMutex);
     uint64_t                              requestId = 0;
 
-    if (enablerP->send_service_request(endpoint, json, requestId) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->send_service_request(endpoint, json, requestId); }) == false)
     {
         //
         // The two ordinary reasons, and they are worth telling apart in the
@@ -2671,7 +2693,7 @@ int serviceInvokeTracked(const char* endpoint, const char* json, uint64_t token)
 
     uint64_t requestId = 0;
 
-    if (enablerP->send_service_request(endpoint, json, requestId) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->send_service_request(endpoint, json, requestId); }) == false)
     {
         COR_W("dds: could not send a request to service '%s' - no server, or the payload does not fit '%s'",
               endpoint, json);
@@ -2713,7 +2735,7 @@ int actionGoalSend(const char* endpoint, const char* json, uint64_t token)
 
     eprosima::ddsenabler::participants::UUID uuid;
 
-    if (enablerP->send_action_goal(endpoint, json, uuid) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->send_action_goal(endpoint, json, uuid); }) == false)
     {
         COR_W("dds: could not send a goal to action '%s' - no server, or the goal does not fit its type", endpoint);
         return BRIDGE_ERR;
@@ -2770,7 +2792,7 @@ int actionGoalCancel(const char* endpoint, uint64_t token)
         c++;
     }
 
-    if (enablerP->cancel_action_goal(endpoint, uuid) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->cancel_action_goal(endpoint, uuid); }) == false)
     {
         COR_W("dds: could not send the cancellation of goal %s on '%s'", text.c_str(), endpoint);
         return BRIDGE_ERR;
@@ -2818,7 +2840,7 @@ static int serviceServe(const char* endpoint, BridgeServiceRequestFunc handler)
         served[endpoint] = handler;
     }
 
-    if (enablerP->announce_service(endpoint) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->announce_service(endpoint); }) == false)
     {
         std::lock_guard<std::mutex> guard(serviceMutex);
 
@@ -2857,7 +2879,7 @@ static int serviceUnserve(const char* endpoint)
     EnablerP enablerP = enablerGet();
 
     if (enablerP != nullptr)
-        enablerP->revoke_service(endpoint);
+        enablerCall(endpoint, [&] { return enablerP->revoke_service(endpoint); });
 
     return BRIDGE_OK;
 }
@@ -2878,7 +2900,7 @@ static int serviceReply(const char* endpoint, uint64_t requestId, const char* js
     if (enablerP == nullptr)
         return BRIDGE_ERR;
 
-    if (enablerP->send_service_reply(endpoint, json, requestId) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->send_service_reply(endpoint, json, requestId); }) == false)
     {
         COR_W("dds: could not reply to request %llu on service '%s' - answered already, or never asked",
               (unsigned long long) requestId, endpoint);
