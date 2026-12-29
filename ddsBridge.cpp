@@ -241,11 +241,16 @@ static bool fileRead(const char* path, std::vector<char>& buf)
 //
 // typePath - where a type's bytes live on disk
 //
-// A type name is an IDL identifier with '::' separators; '/' never occurs in
-// one, so the name is a filename as it stands.
+// A type name is an IDL identifier with '::' separators, so the name is a
+// filename as it stands. But the name is what a DDS participant says it is: one
+// with a '/' could lead out of typesDirectory. "" for that - it is kept in
+// memory only.
 //
 std::string typePath(const char* typeName)
 {
+    if (strchr(typeName, '/') != nullptr)
+        return "";
+
     return typesDirectory + "/" + typeName + ".bin";
 }
 
@@ -293,6 +298,13 @@ void typeNotification(const char*          typeName,
     // one as it was.
     //
     std::string path    = typePath(typeName);
+
+    if (path.empty() == true)
+    {
+        COR_W("dds: type '%s' is not written to '%s': its name holds a '/'", typeName, typesDirectory.c_str());
+        return;
+    }
+
     std::string newPath = path + ".new";
     FILE*       fP      = fopen(newPath.c_str(), "wb");
 
@@ -352,7 +364,7 @@ bool typeQuery(const char*                              typeName,
 
     std::vector<char> buf;
 
-    if (fileRead(typePath(typeName).c_str(), buf) == false)
+    if (fileRead(typePath(typeName).c_str(), buf) == false)            // a path of "" is no file
         return false;
 
     size_t         size = buf.size() - 1;
