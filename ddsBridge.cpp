@@ -1518,7 +1518,8 @@ void logConsumer(const char* fileName, int lineNo, const char* funcName, int cat
 //
 // goalMutex is taken on the delivery thread and by actionGoalSend/Cancel, across
 // their Enabler calls - never on an Enabler thread (see Upcalls), so it cannot
-// be part of a cycle with the Enabler's lock.
+// be part of a cycle with the Enabler's lock. It is not held while the broker is
+// called (goalEvent), whose locks it could be part of a cycle with.
 //
 struct DdsGoal
 {
@@ -1650,7 +1651,11 @@ static std::string statusJson(const char* code, const std::string& message)
 
 // -----------------------------------------------------------------------------
 //
-// goalEvent - hand one event of a goal to the broker. Caller holds goalMutex.
+// goalEvent - hand one event of a goal to the broker
+//
+// The goal is the caller's copy, and goalMutex is not held: the broker stores the event before it returns, and a request that sends or
+// cancels another goal meanwhile must not wait for that. The delivery thread is the only one that reports, so the order of
+// a goal's events is kept.
 //
 static void goalEvent(const DdsGoal& goal, bool final, const char* subAttrName, const char* json, int64_t publishTime, const char* meta = nullptr)
 {
@@ -1712,15 +1717,10 @@ static void goalStateSet(DdsGoal& goal, int state)
 //
 // goalForget - the goal has had its final event. Caller holds goalMutex.
 //
-static void goalForget(const std::string& text)
+static void goalForget(const DdsGoal& goal)
 {
-    auto it = goalsByUuid.find(text);
-
-    if (it == goalsByUuid.end())
-        return;
-
-    uuidByToken.erase(it->second.token);
-    goalsByUuid.erase(it);
+    uuidByToken.erase(goal.token);
+    goalsByUuid.erase(goal.uuidText);
 }
 
 
@@ -1749,7 +1749,7 @@ static bool isCancelReply(const std::string& message)
 //
 static void goalDeliver(const Upcall& upcall)
 {
-    std::lock_guard<std::mutex> guard(goalMutex);
+    std::unique_lock<std::mutex> lock(goalMutex);
 
     std::string text = uuidText(upcall.goalUuid);
     auto        it   = goalsByUuid.find(text);
@@ -1786,7 +1786,10 @@ static void goalDeliver(const Upcall& upcall)
     if (upcall.kind == UpcallGoalFeedback)
     {
         goalStateSet(goal, (goal.state < BridgeGoalExecuting) ? BridgeGoalExecuting : goal.state);
-        goalEvent(goal, false, DDS_ACTION_FEEDBACK, body, upcall.publishTime, metaText);
+
+        DdsGoal copy = goal;
+        lock.unlock();
+        goalEvent(copy, false, DDS_ACTION_FEEDBACK, body, upcall.publishTime, metaText);
         return;
     }
 
@@ -1798,11 +1801,13 @@ static void goalDeliver(const Upcall& upcall)
         // The later of the two ends the goal. The terminal status that came
         // first already set the state this event carries.
         //
-        goalEvent(goal, goal.terminalSeen, DDS_ACTION_RESULT, body, upcall.publishTime, metaText);
+        DdsGoal copy = goal;
 
-        if (goal.terminalSeen == true)
-            goalForget(text);
+        if (copy.terminalSeen == true)
+            goalForget(copy);
 
+        lock.unlock();
+        goalEvent(copy, copy.terminalSeen, DDS_ACTION_RESULT, body, upcall.publishTime, metaText);
         return;
     }
 
@@ -1827,7 +1832,10 @@ static void goalDeliver(const Upcall& upcall)
         }
 
         std::string json = statusJson(code, upcall.statusMessage);
-        goalEvent(goal, false, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
+        DdsGoal     copy = goal;
+
+        lock.unlock();
+        goalEvent(copy, false, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
         return;
     }
 
@@ -1839,7 +1847,10 @@ static void goalDeliver(const Upcall& upcall)
 
     if (terminal == false)
     {
-        goalEvent(goal, false, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
+        DdsGoal copy = goal;
+
+        lock.unlock();
+        goalEvent(copy, false, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
         return;
     }
 
@@ -1857,10 +1868,13 @@ static void goalDeliver(const Upcall& upcall)
     bool noResult = (goal.state == BridgeGoalRejected) || (upcall.statusMessage == "Action goal aborted");
     bool final    = (goal.resultSeen == true) || (noResult == true);
 
-    goalEvent(goal, final, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
+    DdsGoal copy = goal;
 
     if (final == true)
-        goalForget(text);
+        goalForget(copy);
+
+    lock.unlock();
+    goalEvent(copy, final, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
 }
 
 
@@ -1874,8 +1888,9 @@ static void goalDeliver(const Upcall& upcall)
 //
 static void goalSweep()
 {
-    std::lock_guard<std::mutex> guard(goalMutex);
-    auto                        now = std::chrono::steady_clock::now();
+    std::vector<DdsGoal>         ended;
+    std::unique_lock<std::mutex> lock(goalMutex);
+    auto                         now = std::chrono::steady_clock::now();
 
     for (auto it = goalsByUuid.begin(); it != goalsByUuid.end(); )
     {
@@ -1884,7 +1899,7 @@ static void goalSweep()
         if ((goal.terminalSeen == true) && (goal.resultSeen == false) && (now - goal.terminalAt > RESULT_WAIT))
         {
             COR_W("dds: goal %s on '%s' ended without a result - closing it", goal.uuidText.c_str(), goal.endpoint.c_str());
-            goalEvent(goal, true, nullptr, nullptr, 0);
+            ended.push_back(goal);
             uuidByToken.erase(goal.token);
             it = goalsByUuid.erase(it);
         }
@@ -1897,6 +1912,11 @@ static void goalSweep()
         else
             ++it;
     }
+
+    lock.unlock();
+
+    for (const DdsGoal& goal : ended)
+        goalEvent(goal, true, nullptr, nullptr, 0);
 }
 
 
