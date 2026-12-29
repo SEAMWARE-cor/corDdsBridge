@@ -141,6 +141,29 @@ list this repo appears in:
 Nothing of the broker's is linked: `corLog` and the rest resolve from the
 running process, which is linked `rdynamic`.
 
+## Testing
+
+```sh
+make unit            # the unit tests - test/unitTests/, one file per source file
+make unit-san        # ... under the address and undefined-behaviour sanitizers
+make unit-tsan       # ... under the thread sanitizer
+make unit-valgrind   # ... under valgrind
+make coverage        # the lines of each source file that they ran
+```
+
+They need what the build needs, and the cor libs beside this repo, built (corLibs' `bootstrap.sh`).
+
+The plugin runs between two that are played. corBridge's `bridgeTestBroker` is the broker: it writes down every
+call the plugin makes, and a test checks what was said. `fakeEnabler.cpp` is the DDS Enabler: it defines the
+functions of the Enabler that the plugin calls, writes those calls down, and lets a test say what the DDS system
+says - a topic, a sample, a reply, a goal's status - through the callbacks the plugin gave it. No DDS participant
+is made and nothing goes on the network. The configuration is read by the Enabler's own reader, and a change of
+the file is seen by its own file watcher. What does not happen by itself - a disk that is full, five seconds
+that have passed - is a mock (`test/unitTests/mocks.h`).
+
+The bridge against the real Enabler and against ROS 2 is tested in coraine: `bridge_dds_*.test` in
+[test/funcTests/cases](https://github.com/SEAMWARE/coraine/tree/main/test/funcTests/cases).
+
 ## State
 
 Topics, services and actions:
