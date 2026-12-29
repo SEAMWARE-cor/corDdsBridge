@@ -2166,7 +2166,7 @@ int init(const char* configFile, const BridgeBroker* brokerP)
             //
             CorNode* servicesP = (ngP != nullptr) ? corTreeLookup(ngP, "services") : nullptr;
 
-            if (servicesP != nullptr)
+            if ((servicesP != nullptr) && (servicesP->type == CorObject))
             {
                 std::lock_guard<std::mutex> guard(serviceMutex);
 
@@ -2195,7 +2195,7 @@ int init(const char* configFile, const BridgeBroker* brokerP)
             //
             CorNode* actionsP = (ngP != nullptr) ? corTreeLookup(ngP, "actions") : nullptr;
 
-            if (actionsP != nullptr)
+            if ((actionsP != nullptr) && (actionsP->type == CorObject))
             {
                 std::lock_guard<std::mutex> guard(serviceMutex);
 
