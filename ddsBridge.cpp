@@ -241,11 +241,16 @@ static bool fileRead(const char* path, std::vector<char>& buf)
 //
 // typePath - where a type's bytes live on disk
 //
-// A type name is an IDL identifier with '::' separators; '/' never occurs in
-// one, so the name is a filename as it stands.
+// A type name is an IDL identifier with '::' separators, so the name is a
+// filename as it stands. But the name is what a DDS participant says it is: one
+// with a '/' could lead out of typesDirectory. "" for that - it is kept in
+// memory only.
 //
 std::string typePath(const char* typeName)
 {
+    if (strchr(typeName, '/') != nullptr)
+        return "";
+
     return typesDirectory + "/" + typeName + ".bin";
 }
 
@@ -293,6 +298,13 @@ void typeNotification(const char*          typeName,
     // one as it was.
     //
     std::string path    = typePath(typeName);
+
+    if (path.empty() == true)
+    {
+        COR_W("dds: type '%s' is not written to '%s': its name holds a '/'", typeName, typesDirectory.c_str());
+        return;
+    }
+
     std::string newPath = path + ".new";
     FILE*       fP      = fopen(newPath.c_str(), "wb");
 
@@ -352,7 +364,7 @@ bool typeQuery(const char*                              typeName,
 
     std::vector<char> buf;
 
-    if (fileRead(typePath(typeName).c_str(), buf) == false)
+    if (fileRead(typePath(typeName).c_str(), buf) == false)            // a path of "" is no file
         return false;
 
     size_t         size = buf.size() - 1;
@@ -681,7 +693,10 @@ struct Upcall
 };
 
 static const size_t              UPCALL_QUEUE_MAX = 10000;
+static const size_t              UPCALL_BYTES_MAX = 64 * 1024 * 1024;
 static std::deque<Upcall>        upcallQueue;
+static size_t                    upcallBytes = 0;                   // of the payloads in it
+static int                       upcallSends = 0;                   // calls into the Enabler that are under way (enablerCall)
 static std::mutex                upcallMutex;
 static std::condition_variable   upcallReady;
 static std::condition_variable   upcallRoom;
@@ -698,13 +713,31 @@ static void goalSweep();
 
 // -----------------------------------------------------------------------------
 //
+// upcallRoomFor - may a callback queue one more? Caller holds upcallMutex. Yes also as the plugin closes: it queues nothing then
+//
+// By number and by size. The one that takes the queue past UPCALL_BYTES_MAX is let in: a payload bigger than that is
+// delivered too.
+//
+// And without a bound while a call into the Enabler is under way. That call may be waiting for the Enabler's lock, which the
+// callback holds, and hold a lock itself (goalMutex, trackedMutex, one of the broker's) that the delivery thread needs before
+// it can make room: were the callback to wait, none of the three would ever go on.
+//
+static bool upcallRoomFor()
+{
+    return (upcallRunning == false) || (upcallSends > 0) || ((upcallQueue.size() < UPCALL_QUEUE_MAX) && (upcallBytes < UPCALL_BYTES_MAX));
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // upcallQueueAdd - on an ENABLER thread: copy, queue, return
 //
 static void upcallQueueAdd(UpcallKind kind, const char* endpoint, const char* json, uint64_t requestId, int64_t publishTime)
 {
     std::unique_lock<std::mutex> lock(upcallMutex);
 
-    upcallRoom.wait(lock, [] { return (upcallRunning == false) || (upcallQueue.size() < UPCALL_QUEUE_MAX); });
+    upcallRoom.wait(lock, upcallRoomFor);
 
     if (upcallRunning == false)
         return;                                        // closing - nothing reaches the broker from here on
@@ -718,6 +751,7 @@ static void upcallQueueAdd(UpcallKind kind, const char* endpoint, const char* js
     upcall.publishTime = publishTime;
     upcall.statusCode  = 0;
 
+    upcallBytes += upcall.json.size();
     upcallQueue.push_back(std::move(upcall));
     upcallReady.notify_one();
 }
@@ -728,11 +762,12 @@ static void upcallQueueAdd(UpcallKind kind, const char* endpoint, const char* js
 //
 // upcallDiscoveredQueueAdd - a service or action discovered, on an ENABLER thread: queue, return
 //
+// Without waiting for room: channelAdd reports as well, and the broker may call that from inside a report, on the thread that
+// makes the room. There is one per service or action announced, and a name is all it holds.
+//
 static void upcallDiscoveredQueueAdd(const char* endpoint, BridgeChannelKind kind)
 {
-    std::unique_lock<std::mutex> lock(upcallMutex);
-
-    upcallRoom.wait(lock, [] { return (upcallRunning == false) || (upcallQueue.size() < UPCALL_QUEUE_MAX); });
+    std::lock_guard<std::mutex> guard(upcallMutex);
 
     if (upcallRunning == false)
         return;
@@ -746,6 +781,7 @@ static void upcallDiscoveredQueueAdd(const char* endpoint, BridgeChannelKind kin
     upcall.statusCode  = 0;
     upcall.channelKind = kind;
 
+    upcallBytes += upcall.json.size();
     upcallQueue.push_back(std::move(upcall));
     upcallReady.notify_one();
 }
@@ -790,7 +826,7 @@ static void upcallGoalQueueAdd(UpcallKind                                       
 {
     std::unique_lock<std::mutex> lock(upcallMutex);
 
-    upcallRoom.wait(lock, [] { return (upcallRunning == false) || (upcallQueue.size() < UPCALL_QUEUE_MAX); });
+    upcallRoom.wait(lock, upcallRoomFor);
 
     if (upcallRunning == false)
         return;
@@ -806,6 +842,7 @@ static void upcallGoalQueueAdd(UpcallKind                                       
     upcall.statusCode    = statusCode;
     upcall.statusMessage = (statusMessage != nullptr) ? statusMessage : "";
 
+    upcallBytes += upcall.json.size();
     upcallQueue.push_back(std::move(upcall));
     upcallReady.notify_one();
 }
@@ -850,6 +887,7 @@ static void upcallLoop()
 
             upcall = std::move(upcallQueue.front());
             upcallQueue.pop_front();
+            upcallBytes -= upcall.json.size();
             upcallRoom.notify_one();
         }
 
@@ -891,6 +929,7 @@ static void upcallsStop()
 
         upcallRunning = false;
         upcallQueue.clear();
+        upcallBytes = 0;
     }
 
     upcallReady.notify_all();
@@ -2521,6 +2560,48 @@ int channelDel(const char* endpoint)
 
 // -----------------------------------------------------------------------------
 //
+// enablerCall - a call into the Enabler that sends; what it throws is a false
+//
+// The Enabler parses and prints a goal with nlohmann::json and does not catch what that throws - on a text that is not
+// UTF-8, for one. Here it would end the broker.
+//
+// The callbacks do not wait for room in the queue meanwhile - see upcallRoomFor.
+//
+struct UpcallSend
+{
+    UpcallSend()
+    {
+        std::lock_guard<std::mutex> guard(upcallMutex);
+        ++upcallSends;
+        upcallRoom.notify_all();
+    }
+
+    ~UpcallSend()
+    {
+        std::lock_guard<std::mutex> guard(upcallMutex);
+        --upcallSends;
+    }
+};
+
+template <class Call> static bool enablerCall(const char* endpoint, Call call)
+{
+    UpcallSend send;
+
+    try
+    {
+        return call();
+    }
+    catch (const std::exception& e)
+    {
+        COR_W("dds: the DDS Enabler failed on '%s': %s", endpoint, e.what());
+        return false;
+    }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // publish -
 //
 // Called on a BROKER thread, inside the request that changed the attribute, so
@@ -2539,7 +2620,7 @@ int publish(const char* endpoint, const char* json)
     //
     // std::string, right here, is the reason this file is C++.
     //
-    if (enablerP->publish(endpoint, json) == true)
+    if (enablerCall(endpoint, [&] { return enablerP->publish(endpoint, json); }) == true)
         return BRIDGE_OK;
 
     //
@@ -2603,7 +2684,7 @@ int serviceInvoke(const char* endpoint, const char* json)
     std::lock_guard<std::recursive_mutex> guard(trackedMutex);
     uint64_t                              requestId = 0;
 
-    if (enablerP->send_service_request(endpoint, json, requestId) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->send_service_request(endpoint, json, requestId); }) == false)
     {
         //
         // The two ordinary reasons, and they are worth telling apart in the
@@ -2659,7 +2740,7 @@ int serviceInvokeTracked(const char* endpoint, const char* json, uint64_t token)
 
     uint64_t requestId = 0;
 
-    if (enablerP->send_service_request(endpoint, json, requestId) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->send_service_request(endpoint, json, requestId); }) == false)
     {
         COR_W("dds: could not send a request to service '%s' - no server, or the payload does not fit '%s'",
               endpoint, json);
@@ -2701,7 +2782,7 @@ int actionGoalSend(const char* endpoint, const char* json, uint64_t token)
 
     eprosima::ddsenabler::participants::UUID uuid;
 
-    if (enablerP->send_action_goal(endpoint, json, uuid) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->send_action_goal(endpoint, json, uuid); }) == false)
     {
         COR_W("dds: could not send a goal to action '%s' - no server, or the goal does not fit its type", endpoint);
         return BRIDGE_ERR;
@@ -2758,7 +2839,7 @@ int actionGoalCancel(const char* endpoint, uint64_t token)
         c++;
     }
 
-    if (enablerP->cancel_action_goal(endpoint, uuid) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->cancel_action_goal(endpoint, uuid); }) == false)
     {
         COR_W("dds: could not send the cancellation of goal %s on '%s'", text.c_str(), endpoint);
         return BRIDGE_ERR;
@@ -2806,7 +2887,7 @@ static int serviceServe(const char* endpoint, BridgeServiceRequestFunc handler)
         served[endpoint] = handler;
     }
 
-    if (enablerP->announce_service(endpoint) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->announce_service(endpoint); }) == false)
     {
         std::lock_guard<std::mutex> guard(serviceMutex);
 
@@ -2845,7 +2926,7 @@ static int serviceUnserve(const char* endpoint)
     EnablerP enablerP = enablerGet();
 
     if (enablerP != nullptr)
-        enablerP->revoke_service(endpoint);
+        enablerCall(endpoint, [&] { return enablerP->revoke_service(endpoint); });
 
     return BRIDGE_OK;
 }
@@ -2866,7 +2947,7 @@ static int serviceReply(const char* endpoint, uint64_t requestId, const char* js
     if (enablerP == nullptr)
         return BRIDGE_ERR;
 
-    if (enablerP->send_service_reply(endpoint, json, requestId) == false)
+    if (enablerCall(endpoint, [&] { return enablerP->send_service_reply(endpoint, json, requestId); }) == false)
     {
         COR_W("dds: could not reply to request %llu on service '%s' - answered already, or never asked",
               (unsigned long long) requestId, endpoint);
