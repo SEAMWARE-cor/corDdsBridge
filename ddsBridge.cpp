@@ -1529,12 +1529,14 @@ struct DdsGoal
     bool                                      terminalSeen = false;
     bool                                      resultSeen   = false;
     std::chrono::steady_clock::time_point     terminalAt;
+    std::chrono::steady_clock::time_point     sentAt;
 };
 
 static std::mutex                                  goalMutex;
 static std::map<std::string, DdsGoal>              goalsByUuid;     // uuidText -> goal
 static std::map<uint64_t, std::string>             uuidByToken;     // token    -> uuidText
 static const std::chrono::seconds                  RESULT_WAIT(5);
+static const std::chrono::hours                    GOAL_KEEP(2);    // the broker lets go of a goal after one
 
 #define DDS_ACTION_FEEDBACK  "ddsActionFeedback"
 #define DDS_ACTION_STATUS    "ddsActionStatus"
@@ -1851,6 +1853,9 @@ static void goalDeliver(const Upcall& upcall)
 //
 // goalSweep - end the goals whose result has not come RESULT_WAIT after their end
 //
+// And forget, GOAL_KEEP after it was sent, a goal whose end never came: its server is gone. The broker is not told: it lets
+// go of a goal by itself, before that.
+//
 static void goalSweep()
 {
     std::lock_guard<std::mutex> guard(goalMutex);
@@ -1864,6 +1869,12 @@ static void goalSweep()
         {
             COR_W("dds: goal %s on '%s' ended without a result - closing it", goal.uuidText.c_str(), goal.endpoint.c_str());
             goalEvent(goal, true, nullptr, nullptr, 0);
+            uuidByToken.erase(goal.token);
+            it = goalsByUuid.erase(it);
+        }
+        else if (now - goal.sentAt > GOAL_KEEP)
+        {
+            COR_W("dds: goal %s on '%s' has not ended in two hours - forgotten", goal.uuidText.c_str(), goal.endpoint.c_str());
             uuidByToken.erase(goal.token);
             it = goalsByUuid.erase(it);
         }
@@ -2624,6 +2635,7 @@ int actionGoalSend(const char* endpoint, const char* json, uint64_t token)
     goal.token    = token;
     goal.endpoint = endpoint;
     goal.uuidText = uuidText(uuid);
+    goal.sentAt   = std::chrono::steady_clock::now();
 
     goalsByUuid[goal.uuidText] = goal;
     uuidByToken[token]         = goal.uuidText;
