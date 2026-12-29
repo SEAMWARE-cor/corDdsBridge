@@ -1,0 +1,89 @@
+#
+# Check that the bridge still satisfies the bridge contract, build it against the DDS Enabler, and run its unit tests.
+#
+# The job runs inside the cor stack's CI base image - the image coraine's own CI uses, which carries the DDS Enabler
+# in /usr/local - and the repos are SIBLINGS, as on a workstation: this one in stack/<repo>, corLibs' bootstrap.sh
+# clones the cor libs beside it. The tests make no DDS participant; the bridge with a broker and the real Enabler is
+# tested in coraine's CI (bridge_dds_*.test).
+#
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    #
+    # Pinned, as in coraine's ci.yml: a red run is then a change in this repo, not in the image.
+    # The tag moves with coraine's.
+    #
+    # The thread sanitizer turns address randomisation off for its process, which docker's default seccomp profile refuses.
+    #
+    container:
+      image: quay.io/seamware/coraine-ci:2026-12-27-db7584b
+      options: --security-opt seccomp=unconfined
+
+    env:
+      SEAMWARE_PLUGIN_DIR: /opt/seamware/plugins
+
+    steps:
+      - name: Check out this bridge
+        uses: actions/checkout@v4
+        with:
+          path: stack/bridge
+
+      - name: Check out corLibs
+        uses: actions/checkout@v4
+        with:
+          repository: SEAMWARE-cor/corLibs
+          path: stack/corLibs
+
+      - name: Clone and build the cor libs
+        working-directory: stack/corLibs
+        run: ./bootstrap.sh
+
+      - name: What the image may lack
+        run: |
+          command -v valgrind > /dev/null || { apt-get update -qq && apt-get install -y -qq valgrind; }
+
+      #
+      # Seconds, and first: it names a broken contract as such, before the full build can fail on it
+      #
+      - name: Bridge contract check
+        working-directory: stack/bridge
+        run: make contract
+
+      #
+      # ON: an Enabler that is missing is an error here, not a build that is skipped
+      #
+      - name: Build the bridge - release, then debug
+        working-directory: stack/bridge
+        run: |
+          make COR_BRIDGE_DDS=ON BUILD=release
+          make COR_BRIDGE_DDS=ON clean
+          make COR_BRIDGE_DDS=ON
+
+      - name: The plugin exports bridgeRegister and corNodeLayout, and nothing else of its own in C
+        working-directory: stack/bridge
+        run: |
+          nm -D --defined-only dds.so | awk '$3 !~ /^_Z/ { print $3 }' | sort > exports.txt
+          cat exports.txt
+          printf 'bridgeRegister\ncorNodeLayout\n' | diff - exports.txt
+
+      - name: Unit tests - plain, sanitizers, valgrind
+        working-directory: stack/bridge
+        run: |
+          make COR_BRIDGE_DDS=ON -j4 unit
+          make COR_BRIDGE_DDS=ON -j4 unit-san
+          make COR_BRIDGE_DDS=ON -j4 unit-tsan
+          make COR_BRIDGE_DDS=ON unit-valgrind
+
+      - name: Coverage
+        working-directory: stack/bridge
+        run: |
+          make -s COR_BRIDGE_DDS=ON coverage > coverage.txt
+          { echo '```'; grep '%' coverage.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          tail -1 coverage.txt

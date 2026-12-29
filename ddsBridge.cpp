@@ -7,8 +7,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <cstdio>                                      // snprintf, fopen, fread, fwrite
-#include <cstring>                                     // strcmp, memcpy
+#include <cstdio>                                      // snprintf, fopen, fread, fwrite, rename, remove
+#include <cerrno>                                      // errno
+#include <cstring>                                     // strcmp, memcpy, strerror
 #include <algorithm>                                   // std::min
 #include <atomic>                                      // std::atomic
 #include <map>                                         // std::map
@@ -23,9 +24,11 @@
 
 #include <link.h>                                      // dl_iterate_phdr, dl_phdr_info
 #include <limits.h>                                    // PATH_MAX
+#include <sys/stat.h>                                  // fstat
 #include <cstdlib>                                     // realpath
 
 #include <fastdds/config.hpp>                          // FASTDDS_VERSION_STR
+#include <fastdds/dds/log/Log.hpp>                     // Log::Kind
 #include <fastcdr/config.h>                            // FASTCDR_VERSION_STR
 #include <ddsenabler/library/config.h>                 // DDSENABLER_VERSION_MAJOR, DDSENABLER_VERSION_MINOR
 
@@ -67,7 +70,29 @@ const char*          bridgeAlias = "dds";
 
 namespace {
 
-std::shared_ptr<eprosima::ddsenabler::DDSEnabler>  enabler;
+typedef std::shared_ptr<eprosima::ddsenabler::DDSEnabler>  EnablerP;
+
+//
+// The Enabler. init and close set it; the broker's threads, the delivery thread and the file watcher's use it, each through
+// a copy of its own (enablerGet) - the Enabler then lives until the last call into it has returned
+//
+static EnablerP    enabler;
+static std::mutex  enablerMutex;
+
+static EnablerP enablerGet()
+{
+    std::lock_guard<std::mutex> guard(enablerMutex);
+    return enabler;
+}
+
+static void enablerSet(EnablerP enablerP)
+{
+    {
+        std::lock_guard<std::mutex> guard(enablerMutex);
+        enabler.swap(enablerP);
+    }
+}                                                      // the one before goes here, outside the lock
+
 std::unique_ptr<eprosima::utils::event::FileWatcherHandler>  configWatcher;   // the --bridgeConfig file (configReload)
 
 //
@@ -124,9 +149,6 @@ static bool isCarried(const char* endpoint)
 // A stale refusal would outlive the configuration that caused it.
 //
 std::set<std::string>                   unwanted;
-
-char  versionBuffer[256];
-
 
 //
 // What the DDS system has told us about itself.
@@ -188,6 +210,35 @@ std::string  typesDirectory;
 
 // -----------------------------------------------------------------------------
 //
+// fileRead - a regular file's bytes, and a zero after them; false: it cannot be read, or is empty
+//
+// A directory can be opened too, and its size is then any number: what is no regular file is not read.
+//
+static bool fileRead(const char* path, std::vector<char>& buf)
+{
+    FILE* fP = fopen(path, "rb");
+
+    if (fP == nullptr)
+        return false;
+
+    struct stat st;
+    bool        read = false;
+
+    if ((fstat(fileno(fP), &st) == 0) && S_ISREG(st.st_mode) && (st.st_size > 0))
+    {
+        buf.assign((size_t) st.st_size + 1, 0);
+        read = (fread(buf.data(), 1, (size_t) st.st_size, fP) == (size_t) st.st_size);
+    }
+
+    fclose(fP);
+
+    return read;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // typePath - where a type's bytes live on disk
 //
 // A type name is an IDL identifier with '::' separators; '/' never occurs in
@@ -237,7 +288,13 @@ void typeNotification(const char*          typeName,
     // Written so a restart is not blind until every publisher happens to
     // announce itself again.
     //
-    FILE* fP = fopen(typePath(typeName).c_str(), "wb");
+    // Under a name of its own until all of it is there: half a type is not read
+    // by the next run, and a disk that is full leaves the file of an earlier
+    // one as it was.
+    //
+    std::string path    = typePath(typeName);
+    std::string newPath = path + ".new";
+    FILE*       fP      = fopen(newPath.c_str(), "wb");
 
     if (fP == nullptr)
     {
@@ -245,8 +302,16 @@ void typeNotification(const char*          typeName,
         return;
     }
 
-    fwrite(serializedTypeInternal, 1, serializedTypeInternalSize, fP);
-    fclose(fP);
+    bool written = (fwrite(serializedTypeInternal, 1, serializedTypeInternalSize, fP) == serializedTypeInternalSize);
+
+    if (fclose(fP) != 0)
+        written = false;
+
+    if ((written == false) || (rename(newPath.c_str(), path.c_str()) != 0))
+    {
+        COR_W("dds: type '%s' could not be written to '%s': %s", typeName, typesDirectory.c_str(), strerror(errno));
+        remove(newPath.c_str());
+    }
 }
 
 
@@ -285,30 +350,15 @@ bool typeQuery(const char*                              typeName,
     if (typesDirectory.empty() == true)
         return false;
 
-    FILE* fP = fopen(typePath(typeName).c_str(), "rb");
+    std::vector<char> buf;
 
-    if (fP == nullptr)
+    if (fileRead(typePath(typeName).c_str(), buf) == false)
         return false;
 
-    fseek(fP, 0, SEEK_END);
-    long size = ftell(fP);
-    fseek(fP, 0, SEEK_SET);
-
-    if (size <= 0)
-    {
-        fclose(fP);
-        return false;
-    }
-
+    size_t         size = buf.size() - 1;
     unsigned char* data = new unsigned char[size];
 
-    if (fread(data, 1, (size_t) size, fP) != (size_t) size)
-    {
-        fclose(fP);
-        delete[] data;
-        return false;
-    }
-    fclose(fP);
+    memcpy(data, buf.data(), size);
 
     {
         std::lock_guard<std::mutex> guard(discoveryMutex);
@@ -318,7 +368,7 @@ bool typeQuery(const char*                              typeName,
     serializedTypeInternal.reset(data);
     serializedTypeInternalSize = (uint32_t) size;
 
-    COR_T(0, "dds: loaded type '%s' from disk (%ld bytes)", typeName, size);
+    COR_T(0, "dds: loaded type '%s' from disk (%zu bytes)", typeName, size);
 
     return true;
 }
@@ -615,19 +665,19 @@ enum UpcallKind
 
 struct Upcall
 {
-    UpcallKind   kind;
+    UpcallKind   kind        = UpcallData;
     std::string  endpoint;
     std::string  json;
-    uint64_t     requestId;
-    int64_t      publishTime;
+    uint64_t     requestId   = 0;
+    int64_t      publishTime = 0;
 
     // A goal's events only
-    eprosima::ddsenabler::participants::UUID  goalUuid;
-    int                                       statusCode;
+    eprosima::ddsenabler::participants::UUID  goalUuid{};
+    int                                       statusCode = 0;
     std::string                               statusMessage;
 
     // UpcallDiscovered only
-    BridgeChannelKind                         channelKind;
+    BridgeChannelKind                         channelKind = BridgeChannelTopic;
 };
 
 static const size_t              UPCALL_QUEUE_MAX = 10000;
@@ -768,6 +818,8 @@ static void upcallGoalQueueAdd(UpcallKind                                       
 //
 static void upcallLoop()
 {
+    std::chrono::steady_clock::time_point sweepAt = std::chrono::steady_clock::now();
+
     for (;;)
     {
         Upcall upcall;
@@ -785,12 +837,16 @@ static void upcallLoop()
             if (upcallRunning == false)
                 return;
 
-            if (upcallQueue.empty() == true)
+            if (std::chrono::steady_clock::now() >= sweepAt)
             {
                 lock.unlock();
                 goalSweep();
+                sweepAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
                 continue;
             }
+
+            if (upcallQueue.empty() == true)
+                continue;
 
             upcall = std::move(upcallQueue.front());
             upcallQueue.pop_front();
@@ -1053,7 +1109,9 @@ static void replyDeliver(const char* serviceName, const char* json, uint64_t req
     // ABI 7: the request it answers goes along - "request" beside "reply", in
     // one write, as Orion-LD shows a service call
     //
-    if ((broker->abiVersion >= 7) && (broker->replyExchangeIn != nullptr) && (sentTake(requestId, sent) == true))
+    bool        known = sentTake(requestId, sent);     // taken whether the host can show it or not
+
+    if ((known == true) && (broker->abiVersion >= 7) && (broker->replyExchangeIn != nullptr))
     {
         EnvelopeInfo requestInfo;
         requestInfo.dataType = sent.requestType;
@@ -1402,11 +1460,13 @@ struct LogRepeat
     unsigned long                         left = 0;  // how many since then were not
 };
 
-static std::mutex                         logRepeatMutex;
+static std::mutex                         logMutex;     // held across the broker's logFunction: close() waits for it
 static std::map<std::string, LogRepeat>   logRepeats;
 
 void logConsumer(const char* fileName, int lineNo, const char* funcName, int category, const char* msg)
 {
+    std::lock_guard<std::mutex> lock(logMutex);
+
     if (broker == nullptr)
         return;
 
@@ -1417,7 +1477,6 @@ void logConsumer(const char* fileName, int lineNo, const char* funcName, int cat
     {
         std::string                           key = std::string(funcName ? funcName : "") + '\x1f' + (msg ? msg : "");
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-        std::lock_guard<std::mutex>           lock(logRepeatMutex);
         auto                                  it  = logRepeats.find(key);
 
         if (it != logRepeats.end())
@@ -1440,10 +1499,11 @@ void logConsumer(const char* fileName, int lineNo, const char* funcName, int cat
     }
 
     //
-    // The Enabler's categories run from informational to error in its own
-    // order; anything at or above its error level is an error here.
+    // The category is Fast DDS's Log::Kind: Error 0, Warning 1, Info 2
     //
-    int severity = (category >= 2) ? BRIDGE_LOG_ERROR : (category == 1) ? BRIDGE_LOG_WARNING : BRIDGE_LOG_INFO;
+    using eprosima::fastdds::dds::Log;
+
+    int severity = (category == Log::Kind::Error) ? BRIDGE_LOG_ERROR : (category == Log::Kind::Warning) ? BRIDGE_LOG_WARNING : BRIDGE_LOG_INFO;
 
     std::string text(msg ? msg : "");
 
@@ -1480,7 +1540,8 @@ void logConsumer(const char* fileName, int lineNo, const char* funcName, int cat
 //
 // goalMutex is taken on the delivery thread and by actionGoalSend/Cancel, across
 // their Enabler calls - never on an Enabler thread (see Upcalls), so it cannot
-// be part of a cycle with the Enabler's lock.
+// be part of a cycle with the Enabler's lock. It is not held while the broker is
+// called (goalEvent), whose locks it could be part of a cycle with.
 //
 struct DdsGoal
 {
@@ -1491,12 +1552,14 @@ struct DdsGoal
     bool                                      terminalSeen = false;
     bool                                      resultSeen   = false;
     std::chrono::steady_clock::time_point     terminalAt;
+    std::chrono::steady_clock::time_point     sentAt;
 };
 
 static std::mutex                                  goalMutex;
 static std::map<std::string, DdsGoal>              goalsByUuid;     // uuidText -> goal
 static std::map<uint64_t, std::string>             uuidByToken;     // token    -> uuidText
 static const std::chrono::seconds                  RESULT_WAIT(5);
+static const std::chrono::hours                    GOAL_KEEP(2);    // the broker lets go of a goal after one
 
 #define DDS_ACTION_FEEDBACK  "ddsActionFeedback"
 #define DDS_ACTION_STATUS    "ddsActionStatus"
@@ -1610,7 +1673,11 @@ static std::string statusJson(const char* code, const std::string& message)
 
 // -----------------------------------------------------------------------------
 //
-// goalEvent - hand one event of a goal to the broker. Caller holds goalMutex.
+// goalEvent - hand one event of a goal to the broker
+//
+// The goal is the caller's copy, and goalMutex is not held: the broker stores the event before it returns, and a request that sends or
+// cancels another goal meanwhile must not wait for that. The delivery thread is the only one that reports, so the order of
+// a goal's events is kept.
 //
 static void goalEvent(const DdsGoal& goal, bool final, const char* subAttrName, const char* json, int64_t publishTime, const char* meta = nullptr)
 {
@@ -1655,17 +1722,27 @@ static void goalEvent(const DdsGoal& goal, bool final, const char* subAttrName, 
 
 // -----------------------------------------------------------------------------
 //
+// goalStateSet - where the goal stands now. One that has ended stays as it ended
+//
+// Feedback, the statuses and the reply to a cancel each travel on a topic of their own, and what was sent before the end may
+// come after it. The event is reported all the same; the state it carries is the goal's.
+//
+static void goalStateSet(DdsGoal& goal, int state)
+{
+    if (goal.terminalSeen == false)
+        goal.state = state;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // goalForget - the goal has had its final event. Caller holds goalMutex.
 //
-static void goalForget(const std::string& text)
+static void goalForget(const DdsGoal& goal)
 {
-    auto it = goalsByUuid.find(text);
-
-    if (it == goalsByUuid.end())
-        return;
-
-    uuidByToken.erase(it->second.token);
-    goalsByUuid.erase(it);
+    uuidByToken.erase(goal.token);
+    goalsByUuid.erase(goal.uuidText);
 }
 
 
@@ -1694,7 +1771,7 @@ static bool isCancelReply(const std::string& message)
 //
 static void goalDeliver(const Upcall& upcall)
 {
-    std::lock_guard<std::mutex> guard(goalMutex);
+    std::unique_lock<std::mutex> lock(goalMutex);
 
     std::string text = uuidText(upcall.goalUuid);
     auto        it   = goalsByUuid.find(text);
@@ -1730,8 +1807,11 @@ static void goalDeliver(const Upcall& upcall)
 
     if (upcall.kind == UpcallGoalFeedback)
     {
-        goal.state = BridgeGoalExecuting;
-        goalEvent(goal, false, DDS_ACTION_FEEDBACK, body, upcall.publishTime, metaText);
+        goalStateSet(goal, (goal.state < BridgeGoalExecuting) ? BridgeGoalExecuting : goal.state);
+
+        DdsGoal copy = goal;
+        lock.unlock();
+        goalEvent(copy, false, DDS_ACTION_FEEDBACK, body, upcall.publishTime, metaText);
         return;
     }
 
@@ -1743,11 +1823,13 @@ static void goalDeliver(const Upcall& upcall)
         // The later of the two ends the goal. The terminal status that came
         // first already set the state this event carries.
         //
-        goalEvent(goal, goal.terminalSeen, DDS_ACTION_RESULT, body, upcall.publishTime, metaText);
+        DdsGoal copy = goal;
 
-        if (goal.terminalSeen == true)
-            goalForget(text);
+        if (copy.terminalSeen == true)
+            goalForget(copy);
 
+        lock.unlock();
+        goalEvent(copy, copy.terminalSeen, DDS_ACTION_RESULT, body, upcall.publishTime, metaText);
         return;
     }
 
@@ -1767,23 +1849,30 @@ static void goalDeliver(const Upcall& upcall)
 
         if ((StatusCode) upcall.statusCode == StatusCode::CANCELED)
         {
-            goal.state = BridgeGoalCanceling;
-            code       = "canceling";
+            goalStateSet(goal, BridgeGoalCanceling);
+            code = "canceling";
         }
 
         std::string json = statusJson(code, upcall.statusMessage);
-        goalEvent(goal, false, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
+        DdsGoal     copy = goal;
+
+        lock.unlock();
+        goalEvent(copy, false, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
         return;
     }
 
-    goal.state = goalState(upcall.statusCode, goal.state);
-
+    int         state    = goalState(upcall.statusCode, goal.state);
     std::string json     = statusJson(statusName(upcall.statusCode), upcall.statusMessage);
-    bool        terminal = BRIDGE_GOAL_TERMINAL(goal.state);
+    bool        terminal = BRIDGE_GOAL_TERMINAL(state);
+
+    goalStateSet(goal, state);
 
     if (terminal == false)
     {
-        goalEvent(goal, false, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
+        DdsGoal copy = goal;
+
+        lock.unlock();
+        goalEvent(copy, false, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
         return;
     }
 
@@ -1801,10 +1890,13 @@ static void goalDeliver(const Upcall& upcall)
     bool noResult = (goal.state == BridgeGoalRejected) || (upcall.statusMessage == "Action goal aborted");
     bool final    = (goal.resultSeen == true) || (noResult == true);
 
-    goalEvent(goal, final, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
+    DdsGoal copy = goal;
 
     if (final == true)
-        goalForget(text);
+        goalForget(copy);
+
+    lock.unlock();
+    goalEvent(copy, final, DDS_ACTION_STATUS, json.c_str(), upcall.publishTime);
 }
 
 
@@ -1813,10 +1905,14 @@ static void goalDeliver(const Upcall& upcall)
 //
 // goalSweep - end the goals whose result has not come RESULT_WAIT after their end
 //
+// And forget, GOAL_KEEP after it was sent, a goal whose end never came: its server is gone. The broker is not told: it lets
+// go of a goal by itself, before that.
+//
 static void goalSweep()
 {
-    std::lock_guard<std::mutex> guard(goalMutex);
-    auto                        now = std::chrono::steady_clock::now();
+    std::vector<DdsGoal>         ended;
+    std::unique_lock<std::mutex> lock(goalMutex);
+    auto                         now = std::chrono::steady_clock::now();
 
     for (auto it = goalsByUuid.begin(); it != goalsByUuid.end(); )
     {
@@ -1825,13 +1921,24 @@ static void goalSweep()
         if ((goal.terminalSeen == true) && (goal.resultSeen == false) && (now - goal.terminalAt > RESULT_WAIT))
         {
             COR_W("dds: goal %s on '%s' ended without a result - closing it", goal.uuidText.c_str(), goal.endpoint.c_str());
-            goalEvent(goal, true, nullptr, nullptr, 0);
+            ended.push_back(goal);
+            uuidByToken.erase(goal.token);
+            it = goalsByUuid.erase(it);
+        }
+        else if (now - goal.sentAt > GOAL_KEEP)
+        {
+            COR_W("dds: goal %s on '%s' has not ended in two hours - forgotten", goal.uuidText.c_str(), goal.endpoint.c_str());
             uuidByToken.erase(goal.token);
             it = goalsByUuid.erase(it);
         }
         else
             ++it;
     }
+
+    lock.unlock();
+
+    for (const DdsGoal& goal : ended)
+        goalEvent(goal, true, nullptr, nullptr, 0);
 }
 
 
@@ -2022,21 +2129,9 @@ static YAML::Node moduleToYaml(const CorNode* nodeP)
 //
 static bool moduleLoad(const char* path, YAML::Node& yaml)
 {
-    FILE* fP = fopen(path, "r");
+    std::vector<char> buf;
 
-    if (fP == nullptr)
-        return false;
-
-    fseek(fP, 0, SEEK_END);
-    long size = ftell(fP);
-    fseek(fP, 0, SEEK_SET);
-
-    std::vector<char> buf((size > 0) ? size + 1 : 1, 0);
-    bool              read = (size > 0) && (fread(buf.data(), 1, (size_t) size, fP) == (size_t) size);
-
-    fclose(fP);
-
-    if (read == false)
+    if (fileRead(path, buf) == false)
         return false;
 
     char      kallocBuffer[8192];
@@ -2073,6 +2168,7 @@ static bool moduleLoad(const char* path, YAML::Node& yaml)
 static void configReload(const std::string& path)
 {
     YAML::Node ddsModule;
+    EnablerP   enablerP = enablerGet();
 
     if (moduleLoad(path.c_str(), ddsModule) == false)
     {
@@ -2086,7 +2182,7 @@ static void configReload(const std::string& path)
 
         configuration.ddspipe_configuration.log_configuration.stdout_enable = false;   // logConsumer only - see there
 
-        eprosima::utils::ReturnCode                     ret = enabler->reload_configuration(configuration);
+        eprosima::utils::ReturnCode                     ret = enablerP->reload_configuration(configuration);
 
         if (ret == eprosima::utils::ReturnCode::RETCODE_OK)
             COR_I("dds: configuration reloaded from '%s'", path.c_str());
@@ -2125,23 +2221,15 @@ int init(const char* configFile, const BridgeBroker* brokerP)
     //
     {
         //
-        // fopen and not corFileRead: given an empty base, corFileRead does not
+        // fileRead and not corFileRead: given an empty base, corFileRead does not
         // resolve a plain relative path, and the failure here is SILENT - the
         // typesDirectory would simply never be picked up for anyone who passed
         // --bridgeConfig a relative path.
         //
-        FILE* fP = fopen(configFile, "r");
+        std::vector<char> buf;
 
-        if (fP != nullptr)
+        if (fileRead(configFile, buf) == true)
         {
-            fseek(fP, 0, SEEK_END);
-            long size = ftell(fP);
-            fseek(fP, 0, SEEK_SET);
-
-            std::vector<char> buf((size > 0) ? size + 1 : 1, 0);
-
-            if ((size > 0) && (fread(buf.data(), 1, (size_t) size, fP) == (size_t) size))
-            {
             char      kallocBuffer[8192];
             CorAlloc  kalloc;
             CorJson   corJson;
@@ -2171,7 +2259,7 @@ int init(const char* configFile, const BridgeBroker* brokerP)
             //
             CorNode* servicesP = (ngP != nullptr) ? corTreeLookup(ngP, "services") : nullptr;
 
-            if (servicesP != nullptr)
+            if ((servicesP != nullptr) && (servicesP->type == CorObject))
             {
                 std::lock_guard<std::mutex> guard(serviceMutex);
 
@@ -2200,7 +2288,7 @@ int init(const char* configFile, const BridgeBroker* brokerP)
             //
             CorNode* actionsP = (ngP != nullptr) ? corTreeLookup(ngP, "actions") : nullptr;
 
-            if (actionsP != nullptr)
+            if ((actionsP != nullptr) && (actionsP->type == CorObject))
             {
                 std::lock_guard<std::mutex> guard(serviceMutex);
 
@@ -2223,8 +2311,6 @@ int init(const char* configFile, const BridgeBroker* brokerP)
             }
 
             corAllocBufferReset(&kalloc, true);
-            }
-            fclose(fP);
         }
     }
 
@@ -2289,7 +2375,10 @@ int init(const char* configFile, const BridgeBroker* brokerP)
         //
         configuration.ddspipe_configuration.log_configuration.stdout_enable = false;
 
-        created = eprosima::ddsenabler::create_dds_enabler(configuration, callbacks, enabler);
+        EnablerP enablerP;
+
+        created = eprosima::ddsenabler::create_dds_enabler(configuration, callbacks, enablerP);
+        enablerSet(enablerP);
 
         if (created == true)
         {
@@ -2326,17 +2415,23 @@ int init(const char* configFile, const BridgeBroker* brokerP)
 // Enabler stops its threads - nothing more is queued - and stopping the
 // delivery thread, which discards what was still queued, stops the rest.
 //
+// The Channels go after that: until then a sample is judged by them.
+//
+// A request that is still inside the Enabler keeps it alive until it returns.
+// The Enabler's log sink outlives the Enabler: logConsumer looks at the broker
+// under logMutex, and close() takes it away under the same.
+//
 void close()
 {
+    configWatcher.reset();                             // before the Enabler a reload reaches
+    enablerSet(nullptr);
+    upcallsStop();
+
     {
         std::lock_guard<std::mutex> guard(carriedMutex);
         carried.clear();
         unwanted.clear();
     }
-
-    configWatcher.reset();                             // before the Enabler a reload reaches
-    enabler.reset();
-    upcallsStop();
 
     {
         std::lock_guard<std::mutex> guard(goalMutex);
@@ -2344,6 +2439,7 @@ void close()
         uuidByToken.clear();
     }
 
+    std::lock_guard<std::mutex> guard(logMutex);
     broker = nullptr;
 }
 
@@ -2435,13 +2531,15 @@ int publish(const char* endpoint, const char* json)
     if ((endpoint == nullptr) || (json == nullptr))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
     //
     // std::string, right here, is the reason this file is C++.
     //
-    if (enabler->publish(endpoint, json) == true)
+    if (enablerP->publish(endpoint, json) == true)
         return BRIDGE_OK;
 
     //
@@ -2493,7 +2591,9 @@ int serviceInvoke(const char* endpoint, const char* json)
     if ((endpoint == nullptr) || (json == nullptr))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
     //
@@ -2503,7 +2603,7 @@ int serviceInvoke(const char* endpoint, const char* json)
     std::lock_guard<std::recursive_mutex> guard(trackedMutex);
     uint64_t                              requestId = 0;
 
-    if (enabler->send_service_request(endpoint, json, requestId) == false)
+    if (enablerP->send_service_request(endpoint, json, requestId) == false)
     {
         //
         // The two ordinary reasons, and they are worth telling apart in the
@@ -2537,7 +2637,9 @@ int serviceInvokeTracked(const char* endpoint, const char* json, uint64_t token)
     if ((endpoint == nullptr) || (json == nullptr) || (token == 0))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
     std::lock_guard<std::recursive_mutex> guard(trackedMutex);
@@ -2557,7 +2659,7 @@ int serviceInvokeTracked(const char* endpoint, const char* json, uint64_t token)
 
     uint64_t requestId = 0;
 
-    if (enabler->send_service_request(endpoint, json, requestId) == false)
+    if (enablerP->send_service_request(endpoint, json, requestId) == false)
     {
         COR_W("dds: could not send a request to service '%s' - no server, or the payload does not fit '%s'",
               endpoint, json);
@@ -2590,14 +2692,16 @@ int actionGoalSend(const char* endpoint, const char* json, uint64_t token)
     if ((endpoint == nullptr) || (json == nullptr) || (token == 0))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
     std::lock_guard<std::mutex> guard(goalMutex);
 
     eprosima::ddsenabler::participants::UUID uuid;
 
-    if (enabler->send_action_goal(endpoint, json, uuid) == false)
+    if (enablerP->send_action_goal(endpoint, json, uuid) == false)
     {
         COR_W("dds: could not send a goal to action '%s' - no server, or the goal does not fit its type", endpoint);
         return BRIDGE_ERR;
@@ -2608,6 +2712,7 @@ int actionGoalSend(const char* endpoint, const char* json, uint64_t token)
     goal.token    = token;
     goal.endpoint = endpoint;
     goal.uuidText = uuidText(uuid);
+    goal.sentAt   = std::chrono::steady_clock::now();
 
     goalsByUuid[goal.uuidText] = goal;
     uuidByToken[token]         = goal.uuidText;
@@ -2625,7 +2730,9 @@ int actionGoalSend(const char* endpoint, const char* json, uint64_t token)
 //
 int actionGoalCancel(const char* endpoint, uint64_t token)
 {
-    if ((endpoint == nullptr) || (enabler == nullptr))
+    EnablerP enablerP = enablerGet();
+
+    if ((endpoint == nullptr) || (enablerP == nullptr))
         return BRIDGE_BAD_INPUT;
 
     std::lock_guard<std::mutex> guard(goalMutex);
@@ -2651,7 +2758,7 @@ int actionGoalCancel(const char* endpoint, uint64_t token)
         c++;
     }
 
-    if (enabler->cancel_action_goal(endpoint, uuid) == false)
+    if (enablerP->cancel_action_goal(endpoint, uuid) == false)
     {
         COR_W("dds: could not send the cancellation of goal %s on '%s'", text.c_str(), endpoint);
         return BRIDGE_ERR;
@@ -2673,8 +2780,12 @@ static int serviceServe(const char* endpoint, BridgeServiceRequestFunc handler)
     if ((endpoint == nullptr) || (handler == nullptr))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
+
+    BridgeServiceRequestFunc before = nullptr;         // who serves it already - the Enabler then refuses
 
     {
         std::lock_guard<std::mutex> guard(serviceMutex);
@@ -2687,13 +2798,22 @@ static int serviceServe(const char* endpoint, BridgeServiceRequestFunc handler)
         // map. Registering afterwards leaves a window in which the first
         // request of a run is answered by nobody.
         //
+        auto it = served.find(endpoint);
+
+        if (it != served.end())
+            before = it->second;
+
         served[endpoint] = handler;
     }
 
-    if (enabler->announce_service(endpoint) == false)
+    if (enablerP->announce_service(endpoint) == false)
     {
         std::lock_guard<std::mutex> guard(serviceMutex);
-        served.erase(endpoint);
+
+        if (before != nullptr)
+            served[endpoint] = before;
+        else
+            served.erase(endpoint);
 
         COR_W("dds: could not announce service '%s' - are its types configured, and on disk?", endpoint);
         return BRIDGE_ERR;
@@ -2722,8 +2842,10 @@ static int serviceUnserve(const char* endpoint)
             return BRIDGE_NOT_FOUND;
     }
 
-    if (enabler != nullptr)
-        enabler->revoke_service(endpoint);
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP != nullptr)
+        enablerP->revoke_service(endpoint);
 
     return BRIDGE_OK;
 }
@@ -2739,10 +2861,12 @@ static int serviceReply(const char* endpoint, uint64_t requestId, const char* js
     if ((endpoint == nullptr) || (json == nullptr))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
-    if (enabler->send_service_reply(endpoint, json, requestId) == false)
+    if (enablerP->send_service_reply(endpoint, json, requestId) == false)
     {
         COR_W("dds: could not reply to request %llu on service '%s' - answered already, or never asked",
               (unsigned long long) requestId, endpoint);
@@ -2875,7 +2999,9 @@ int inventory(const char* from, int depth, int timeoutMs, char** jsonP, char* er
         return BRIDGE_NOT_FOUND;
     }
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
     {
         snprintf(errBuf, errBufLen, "the DDS Enabler is not running");
         return BRIDGE_ERR;
@@ -3114,10 +3240,9 @@ const char* versionInfo()
     static std::string enablerFb = std::to_string(DDSENABLER_VERSION_MAJOR) + "." + std::to_string(DDSENABLER_VERSION_MINOR);
     static std::string enabler   = soVersion("libddsenabler.so.",  enablerFb.c_str());
 
-    snprintf(versionBuffer, sizeof(versionBuffer), "dds %s (Fast DDS %s, Fast CDR %s, DDS Enabler %s)",
-             CORDDSBRIDGE_VERSION, fastdds.c_str(), fastcdr.c_str(), enabler.c_str());
+    static std::string version   = "dds " CORDDSBRIDGE_VERSION " (Fast DDS " + fastdds + ", Fast CDR " + fastcdr + ", DDS Enabler " + enabler + ")";
 
-    return versionBuffer;
+    return version.c_str();
 }
 
 }  // namespace dds
