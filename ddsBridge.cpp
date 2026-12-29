@@ -150,9 +150,6 @@ static bool isCarried(const char* endpoint)
 //
 std::set<std::string>                   unwanted;
 
-char  versionBuffer[256];
-
-
 //
 // What the DDS system has told us about itself.
 //
@@ -3243,10 +3240,9 @@ const char* versionInfo()
     static std::string enablerFb = std::to_string(DDSENABLER_VERSION_MAJOR) + "." + std::to_string(DDSENABLER_VERSION_MINOR);
     static std::string enabler   = soVersion("libddsenabler.so.",  enablerFb.c_str());
 
-    snprintf(versionBuffer, sizeof(versionBuffer), "dds %s (Fast DDS %s, Fast CDR %s, DDS Enabler %s)",
-             CORDDSBRIDGE_VERSION, fastdds.c_str(), fastcdr.c_str(), enabler.c_str());
+    static std::string version   = "dds " CORDDSBRIDGE_VERSION " (Fast DDS " + fastdds + ", Fast CDR " + fastcdr + ", DDS Enabler " + enabler + ")";
 
-    return versionBuffer;
+    return version.c_str();
 }
 
 }  // namespace dds
