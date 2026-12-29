@@ -693,7 +693,9 @@ struct Upcall
 };
 
 static const size_t              UPCALL_QUEUE_MAX = 10000;
+static const size_t              UPCALL_BYTES_MAX = 64 * 1024 * 1024;
 static std::deque<Upcall>        upcallQueue;
+static size_t                    upcallBytes = 0;                   // of the payloads in it
 static std::mutex                upcallMutex;
 static std::condition_variable   upcallReady;
 static std::condition_variable   upcallRoom;
@@ -710,13 +712,27 @@ static void goalSweep();
 
 // -----------------------------------------------------------------------------
 //
+// upcallRoomFor - may a callback queue one more? Caller holds upcallMutex. Yes also as the plugin closes: it queues nothing then
+//
+// By number and by size. The one that takes the queue past UPCALL_BYTES_MAX is let in: a payload bigger than that is
+// delivered too.
+//
+static bool upcallRoomFor()
+{
+    return (upcallRunning == false) || ((upcallQueue.size() < UPCALL_QUEUE_MAX) && (upcallBytes < UPCALL_BYTES_MAX));
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // upcallQueueAdd - on an ENABLER thread: copy, queue, return
 //
 static void upcallQueueAdd(UpcallKind kind, const char* endpoint, const char* json, uint64_t requestId, int64_t publishTime)
 {
     std::unique_lock<std::mutex> lock(upcallMutex);
 
-    upcallRoom.wait(lock, [] { return (upcallRunning == false) || (upcallQueue.size() < UPCALL_QUEUE_MAX); });
+    upcallRoom.wait(lock, upcallRoomFor);
 
     if (upcallRunning == false)
         return;                                        // closing - nothing reaches the broker from here on
@@ -730,6 +746,7 @@ static void upcallQueueAdd(UpcallKind kind, const char* endpoint, const char* js
     upcall.publishTime = publishTime;
     upcall.statusCode  = 0;
 
+    upcallBytes += upcall.json.size();
     upcallQueue.push_back(std::move(upcall));
     upcallReady.notify_one();
 }
@@ -744,7 +761,7 @@ static void upcallDiscoveredQueueAdd(const char* endpoint, BridgeChannelKind kin
 {
     std::unique_lock<std::mutex> lock(upcallMutex);
 
-    upcallRoom.wait(lock, [] { return (upcallRunning == false) || (upcallQueue.size() < UPCALL_QUEUE_MAX); });
+    upcallRoom.wait(lock, upcallRoomFor);
 
     if (upcallRunning == false)
         return;
@@ -758,6 +775,7 @@ static void upcallDiscoveredQueueAdd(const char* endpoint, BridgeChannelKind kin
     upcall.statusCode  = 0;
     upcall.channelKind = kind;
 
+    upcallBytes += upcall.json.size();
     upcallQueue.push_back(std::move(upcall));
     upcallReady.notify_one();
 }
@@ -802,7 +820,7 @@ static void upcallGoalQueueAdd(UpcallKind                                       
 {
     std::unique_lock<std::mutex> lock(upcallMutex);
 
-    upcallRoom.wait(lock, [] { return (upcallRunning == false) || (upcallQueue.size() < UPCALL_QUEUE_MAX); });
+    upcallRoom.wait(lock, upcallRoomFor);
 
     if (upcallRunning == false)
         return;
@@ -818,6 +836,7 @@ static void upcallGoalQueueAdd(UpcallKind                                       
     upcall.statusCode    = statusCode;
     upcall.statusMessage = (statusMessage != nullptr) ? statusMessage : "";
 
+    upcallBytes += upcall.json.size();
     upcallQueue.push_back(std::move(upcall));
     upcallReady.notify_one();
 }
@@ -862,6 +881,7 @@ static void upcallLoop()
 
             upcall = std::move(upcallQueue.front());
             upcallQueue.pop_front();
+            upcallBytes -= upcall.json.size();
             upcallRoom.notify_one();
         }
 
@@ -903,6 +923,7 @@ static void upcallsStop()
 
         upcallRunning = false;
         upcallQueue.clear();
+        upcallBytes = 0;
     }
 
     upcallReady.notify_all();
