@@ -696,6 +696,7 @@ static const size_t              UPCALL_QUEUE_MAX = 10000;
 static const size_t              UPCALL_BYTES_MAX = 64 * 1024 * 1024;
 static std::deque<Upcall>        upcallQueue;
 static size_t                    upcallBytes = 0;                   // of the payloads in it
+static int                       upcallSends = 0;                   // calls into the Enabler that are under way (enablerCall)
 static std::mutex                upcallMutex;
 static std::condition_variable   upcallReady;
 static std::condition_variable   upcallRoom;
@@ -717,9 +718,13 @@ static void goalSweep();
 // By number and by size. The one that takes the queue past UPCALL_BYTES_MAX is let in: a payload bigger than that is
 // delivered too.
 //
+// And without a bound while a call into the Enabler is under way. That call may be waiting for the Enabler's lock, which the
+// callback holds, and hold a lock itself (goalMutex, trackedMutex, one of the broker's) that the delivery thread needs before
+// it can make room: were the callback to wait, none of the three would ever go on.
+//
 static bool upcallRoomFor()
 {
-    return (upcallRunning == false) || ((upcallQueue.size() < UPCALL_QUEUE_MAX) && (upcallBytes < UPCALL_BYTES_MAX));
+    return (upcallRunning == false) || (upcallSends > 0) || ((upcallQueue.size() < UPCALL_QUEUE_MAX) && (upcallBytes < UPCALL_BYTES_MAX));
 }
 
 
@@ -757,11 +762,12 @@ static void upcallQueueAdd(UpcallKind kind, const char* endpoint, const char* js
 //
 // upcallDiscoveredQueueAdd - a service or action discovered, on an ENABLER thread: queue, return
 //
+// Without waiting for room: channelAdd reports as well, and the broker may call that from inside a report, on the thread that
+// makes the room. There is one per service or action announced, and a name is all it holds.
+//
 static void upcallDiscoveredQueueAdd(const char* endpoint, BridgeChannelKind kind)
 {
-    std::unique_lock<std::mutex> lock(upcallMutex);
-
-    upcallRoom.wait(lock, upcallRoomFor);
+    std::lock_guard<std::mutex> guard(upcallMutex);
 
     if (upcallRunning == false)
         return;
@@ -2559,8 +2565,28 @@ int channelDel(const char* endpoint)
 // The Enabler parses and prints a goal with nlohmann::json and does not catch what that throws - on a text that is not
 // UTF-8, for one. Here it would end the broker.
 //
+// The callbacks do not wait for room in the queue meanwhile - see upcallRoomFor.
+//
+struct UpcallSend
+{
+    UpcallSend()
+    {
+        std::lock_guard<std::mutex> guard(upcallMutex);
+        ++upcallSends;
+        upcallRoom.notify_all();
+    }
+
+    ~UpcallSend()
+    {
+        std::lock_guard<std::mutex> guard(upcallMutex);
+        --upcallSends;
+    }
+};
+
 template <class Call> static bool enablerCall(const char* endpoint, Call call)
 {
+    UpcallSend send;
+
     try
     {
         return call();
