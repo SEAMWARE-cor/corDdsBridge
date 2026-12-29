@@ -2684,6 +2684,8 @@ static int serviceServe(const char* endpoint, BridgeServiceRequestFunc handler)
     if (enabler == nullptr)
         return BRIDGE_ERR;
 
+    BridgeServiceRequestFunc before = nullptr;         // who serves it already - the Enabler then refuses
+
     {
         std::lock_guard<std::mutex> guard(serviceMutex);
 
@@ -2695,13 +2697,22 @@ static int serviceServe(const char* endpoint, BridgeServiceRequestFunc handler)
         // map. Registering afterwards leaves a window in which the first
         // request of a run is answered by nobody.
         //
+        auto it = served.find(endpoint);
+
+        if (it != served.end())
+            before = it->second;
+
         served[endpoint] = handler;
     }
 
     if (enabler->announce_service(endpoint) == false)
     {
         std::lock_guard<std::mutex> guard(serviceMutex);
-        served.erase(endpoint);
+
+        if (before != nullptr)
+            served[endpoint] = before;
+        else
+            served.erase(endpoint);
 
         COR_W("dds: could not announce service '%s' - are its types configured, and on disk?", endpoint);
         return BRIDGE_ERR;
