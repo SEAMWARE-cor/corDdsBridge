@@ -799,6 +799,8 @@ static void upcallGoalQueueAdd(UpcallKind                                       
 //
 static void upcallLoop()
 {
+    std::chrono::steady_clock::time_point sweepAt = std::chrono::steady_clock::now();
+
     for (;;)
     {
         Upcall upcall;
@@ -816,12 +818,16 @@ static void upcallLoop()
             if (upcallRunning == false)
                 return;
 
-            if (upcallQueue.empty() == true)
+            if (std::chrono::steady_clock::now() >= sweepAt)
             {
                 lock.unlock();
                 goalSweep();
+                sweepAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
                 continue;
             }
+
+            if (upcallQueue.empty() == true)
+                continue;
 
             upcall = std::move(upcallQueue.front());
             upcallQueue.pop_front();
