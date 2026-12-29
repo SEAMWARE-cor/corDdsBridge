@@ -665,19 +665,19 @@ enum UpcallKind
 
 struct Upcall
 {
-    UpcallKind   kind;
+    UpcallKind   kind        = UpcallData;
     std::string  endpoint;
     std::string  json;
-    uint64_t     requestId;
-    int64_t      publishTime;
+    uint64_t     requestId   = 0;
+    int64_t      publishTime = 0;
 
     // A goal's events only
-    eprosima::ddsenabler::participants::UUID  goalUuid;
-    int                                       statusCode;
+    eprosima::ddsenabler::participants::UUID  goalUuid{};
+    int                                       statusCode = 0;
     std::string                               statusMessage;
 
     // UpcallDiscovered only
-    BridgeChannelKind                         channelKind;
+    BridgeChannelKind                         channelKind = BridgeChannelTopic;
 };
 
 static const size_t              UPCALL_QUEUE_MAX = 10000;
