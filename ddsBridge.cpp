@@ -23,6 +23,7 @@
 
 #include <link.h>                                      // dl_iterate_phdr, dl_phdr_info
 #include <limits.h>                                    // PATH_MAX
+#include <sys/stat.h>                                  // fstat
 #include <cstdlib>                                     // realpath
 
 #include <fastdds/config.hpp>                          // FASTDDS_VERSION_STR
@@ -188,6 +189,35 @@ std::string  typesDirectory;
 
 // -----------------------------------------------------------------------------
 //
+// fileRead - a regular file's bytes, and a zero after them; false: it cannot be read, or is empty
+//
+// A directory can be opened too, and its size is then any number: what is no regular file is not read.
+//
+static bool fileRead(const char* path, std::vector<char>& buf)
+{
+    FILE* fP = fopen(path, "rb");
+
+    if (fP == nullptr)
+        return false;
+
+    struct stat st;
+    bool        read = false;
+
+    if ((fstat(fileno(fP), &st) == 0) && S_ISREG(st.st_mode) && (st.st_size > 0))
+    {
+        buf.assign((size_t) st.st_size + 1, 0);
+        read = (fread(buf.data(), 1, (size_t) st.st_size, fP) == (size_t) st.st_size);
+    }
+
+    fclose(fP);
+
+    return read;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // typePath - where a type's bytes live on disk
 //
 // A type name is an IDL identifier with '::' separators; '/' never occurs in
@@ -285,30 +315,15 @@ bool typeQuery(const char*                              typeName,
     if (typesDirectory.empty() == true)
         return false;
 
-    FILE* fP = fopen(typePath(typeName).c_str(), "rb");
+    std::vector<char> buf;
 
-    if (fP == nullptr)
+    if (fileRead(typePath(typeName).c_str(), buf) == false)
         return false;
 
-    fseek(fP, 0, SEEK_END);
-    long size = ftell(fP);
-    fseek(fP, 0, SEEK_SET);
-
-    if (size <= 0)
-    {
-        fclose(fP);
-        return false;
-    }
-
+    size_t         size = buf.size() - 1;
     unsigned char* data = new unsigned char[size];
 
-    if (fread(data, 1, (size_t) size, fP) != (size_t) size)
-    {
-        fclose(fP);
-        delete[] data;
-        return false;
-    }
-    fclose(fP);
+    memcpy(data, buf.data(), size);
 
     {
         std::lock_guard<std::mutex> guard(discoveryMutex);
@@ -318,7 +333,7 @@ bool typeQuery(const char*                              typeName,
     serializedTypeInternal.reset(data);
     serializedTypeInternalSize = (uint32_t) size;
 
-    COR_T(0, "dds: loaded type '%s' from disk (%ld bytes)", typeName, size);
+    COR_T(0, "dds: loaded type '%s' from disk (%zu bytes)", typeName, size);
 
     return true;
 }
@@ -2022,21 +2037,9 @@ static YAML::Node moduleToYaml(const CorNode* nodeP)
 //
 static bool moduleLoad(const char* path, YAML::Node& yaml)
 {
-    FILE* fP = fopen(path, "r");
+    std::vector<char> buf;
 
-    if (fP == nullptr)
-        return false;
-
-    fseek(fP, 0, SEEK_END);
-    long size = ftell(fP);
-    fseek(fP, 0, SEEK_SET);
-
-    std::vector<char> buf((size > 0) ? size + 1 : 1, 0);
-    bool              read = (size > 0) && (fread(buf.data(), 1, (size_t) size, fP) == (size_t) size);
-
-    fclose(fP);
-
-    if (read == false)
+    if (fileRead(path, buf) == false)
         return false;
 
     char      kallocBuffer[8192];
@@ -2125,23 +2128,15 @@ int init(const char* configFile, const BridgeBroker* brokerP)
     //
     {
         //
-        // fopen and not corFileRead: given an empty base, corFileRead does not
+        // fileRead and not corFileRead: given an empty base, corFileRead does not
         // resolve a plain relative path, and the failure here is SILENT - the
         // typesDirectory would simply never be picked up for anyone who passed
         // --bridgeConfig a relative path.
         //
-        FILE* fP = fopen(configFile, "r");
+        std::vector<char> buf;
 
-        if (fP != nullptr)
+        if (fileRead(configFile, buf) == true)
         {
-            fseek(fP, 0, SEEK_END);
-            long size = ftell(fP);
-            fseek(fP, 0, SEEK_SET);
-
-            std::vector<char> buf((size > 0) ? size + 1 : 1, 0);
-
-            if ((size > 0) && (fread(buf.data(), 1, (size_t) size, fP) == (size_t) size))
-            {
             char      kallocBuffer[8192];
             CorAlloc  kalloc;
             CorJson   corJson;
@@ -2223,8 +2218,6 @@ int init(const char* configFile, const BridgeBroker* brokerP)
             }
 
             corAllocBufferReset(&kalloc, true);
-            }
-            fclose(fP);
         }
     }
 
