@@ -7,8 +7,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <cstdio>                                      // snprintf, fopen, fread, fwrite
-#include <cstring>                                     // strcmp, memcpy
+#include <cstdio>                                      // snprintf, fopen, fread, fwrite, rename, remove
+#include <cerrno>                                      // errno
+#include <cstring>                                     // strcmp, memcpy, strerror
 #include <algorithm>                                   // std::min
 #include <atomic>                                      // std::atomic
 #include <map>                                         // std::map
@@ -267,7 +268,13 @@ void typeNotification(const char*          typeName,
     // Written so a restart is not blind until every publisher happens to
     // announce itself again.
     //
-    FILE* fP = fopen(typePath(typeName).c_str(), "wb");
+    // Under a name of its own until all of it is there: half a type is not read
+    // by the next run, and a disk that is full leaves the file of an earlier
+    // one as it was.
+    //
+    std::string path    = typePath(typeName);
+    std::string newPath = path + ".new";
+    FILE*       fP      = fopen(newPath.c_str(), "wb");
 
     if (fP == nullptr)
     {
@@ -275,8 +282,16 @@ void typeNotification(const char*          typeName,
         return;
     }
 
-    fwrite(serializedTypeInternal, 1, serializedTypeInternalSize, fP);
-    fclose(fP);
+    bool written = (fwrite(serializedTypeInternal, 1, serializedTypeInternalSize, fP) == serializedTypeInternalSize);
+
+    if (fclose(fP) != 0)
+        written = false;
+
+    if ((written == false) || (rename(newPath.c_str(), path.c_str()) != 0))
+    {
+        COR_W("dds: type '%s' could not be written to '%s': %s", typeName, typesDirectory.c_str(), strerror(errno));
+        remove(newPath.c_str());
+    }
 }
 
 
