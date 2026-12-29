@@ -28,6 +28,7 @@
 #include <cstdlib>                                     // realpath
 
 #include <fastdds/config.hpp>                          // FASTDDS_VERSION_STR
+#include <fastdds/dds/log/Log.hpp>                     // Log::Kind
 #include <fastcdr/config.h>                            // FASTCDR_VERSION_STR
 #include <ddsenabler/library/config.h>                 // DDSENABLER_VERSION_MAJOR, DDSENABLER_VERSION_MINOR
 
@@ -1470,10 +1471,11 @@ void logConsumer(const char* fileName, int lineNo, const char* funcName, int cat
     }
 
     //
-    // The Enabler's categories run from informational to error in its own
-    // order; anything at or above its error level is an error here.
+    // The category is Fast DDS's Log::Kind: Error 0, Warning 1, Info 2
     //
-    int severity = (category >= 2) ? BRIDGE_LOG_ERROR : (category == 1) ? BRIDGE_LOG_WARNING : BRIDGE_LOG_INFO;
+    using eprosima::fastdds::dds::Log;
+
+    int severity = (category == Log::Kind::Error) ? BRIDGE_LOG_ERROR : (category == Log::Kind::Warning) ? BRIDGE_LOG_WARNING : BRIDGE_LOG_INFO;
 
     std::string text(msg ? msg : "");
 
