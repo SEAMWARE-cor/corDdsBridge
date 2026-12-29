@@ -70,7 +70,29 @@ const char*          bridgeAlias = "dds";
 
 namespace {
 
-std::shared_ptr<eprosima::ddsenabler::DDSEnabler>  enabler;
+typedef std::shared_ptr<eprosima::ddsenabler::DDSEnabler>  EnablerP;
+
+//
+// The Enabler. init and close set it; the broker's threads, the delivery thread and the file watcher's use it, each through
+// a copy of its own (enablerGet) - the Enabler then lives until the last call into it has returned
+//
+static EnablerP    enabler;
+static std::mutex  enablerMutex;
+
+static EnablerP enablerGet()
+{
+    std::lock_guard<std::mutex> guard(enablerMutex);
+    return enabler;
+}
+
+static void enablerSet(EnablerP enablerP)
+{
+    {
+        std::lock_guard<std::mutex> guard(enablerMutex);
+        enabler.swap(enablerP);
+    }
+}                                                      // the one before goes here, outside the lock
+
 std::unique_ptr<eprosima::utils::event::FileWatcherHandler>  configWatcher;   // the --bridgeConfig file (configReload)
 
 //
@@ -1441,11 +1463,13 @@ struct LogRepeat
     unsigned long                         left = 0;  // how many since then were not
 };
 
-static std::mutex                         logRepeatMutex;
+static std::mutex                         logMutex;     // held across the broker's logFunction: close() waits for it
 static std::map<std::string, LogRepeat>   logRepeats;
 
 void logConsumer(const char* fileName, int lineNo, const char* funcName, int category, const char* msg)
 {
+    std::lock_guard<std::mutex> lock(logMutex);
+
     if (broker == nullptr)
         return;
 
@@ -1456,7 +1480,6 @@ void logConsumer(const char* fileName, int lineNo, const char* funcName, int cat
     {
         std::string                           key = std::string(funcName ? funcName : "") + '\x1f' + (msg ? msg : "");
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-        std::lock_guard<std::mutex>           lock(logRepeatMutex);
         auto                                  it  = logRepeats.find(key);
 
         if (it != logRepeats.end())
@@ -2148,6 +2171,7 @@ static bool moduleLoad(const char* path, YAML::Node& yaml)
 static void configReload(const std::string& path)
 {
     YAML::Node ddsModule;
+    EnablerP   enablerP = enablerGet();
 
     if (moduleLoad(path.c_str(), ddsModule) == false)
     {
@@ -2161,7 +2185,7 @@ static void configReload(const std::string& path)
 
         configuration.ddspipe_configuration.log_configuration.stdout_enable = false;   // logConsumer only - see there
 
-        eprosima::utils::ReturnCode                     ret = enabler->reload_configuration(configuration);
+        eprosima::utils::ReturnCode                     ret = enablerP->reload_configuration(configuration);
 
         if (ret == eprosima::utils::ReturnCode::RETCODE_OK)
             COR_I("dds: configuration reloaded from '%s'", path.c_str());
@@ -2354,7 +2378,10 @@ int init(const char* configFile, const BridgeBroker* brokerP)
         //
         configuration.ddspipe_configuration.log_configuration.stdout_enable = false;
 
-        created = eprosima::ddsenabler::create_dds_enabler(configuration, callbacks, enabler);
+        EnablerP enablerP;
+
+        created = eprosima::ddsenabler::create_dds_enabler(configuration, callbacks, enablerP);
+        enablerSet(enablerP);
 
         if (created == true)
         {
@@ -2391,17 +2418,23 @@ int init(const char* configFile, const BridgeBroker* brokerP)
 // Enabler stops its threads - nothing more is queued - and stopping the
 // delivery thread, which discards what was still queued, stops the rest.
 //
+// The Channels go after that: until then a sample is judged by them.
+//
+// A request that is still inside the Enabler keeps it alive until it returns.
+// The Enabler's log sink outlives the Enabler: logConsumer looks at the broker
+// under logMutex, and close() takes it away under the same.
+//
 void close()
 {
+    configWatcher.reset();                             // before the Enabler a reload reaches
+    enablerSet(nullptr);
+    upcallsStop();
+
     {
         std::lock_guard<std::mutex> guard(carriedMutex);
         carried.clear();
         unwanted.clear();
     }
-
-    configWatcher.reset();                             // before the Enabler a reload reaches
-    enabler.reset();
-    upcallsStop();
 
     {
         std::lock_guard<std::mutex> guard(goalMutex);
@@ -2409,6 +2442,7 @@ void close()
         uuidByToken.clear();
     }
 
+    std::lock_guard<std::mutex> guard(logMutex);
     broker = nullptr;
 }
 
@@ -2500,13 +2534,15 @@ int publish(const char* endpoint, const char* json)
     if ((endpoint == nullptr) || (json == nullptr))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
     //
     // std::string, right here, is the reason this file is C++.
     //
-    if (enabler->publish(endpoint, json) == true)
+    if (enablerP->publish(endpoint, json) == true)
         return BRIDGE_OK;
 
     //
@@ -2558,7 +2594,9 @@ int serviceInvoke(const char* endpoint, const char* json)
     if ((endpoint == nullptr) || (json == nullptr))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
     //
@@ -2568,7 +2606,7 @@ int serviceInvoke(const char* endpoint, const char* json)
     std::lock_guard<std::recursive_mutex> guard(trackedMutex);
     uint64_t                              requestId = 0;
 
-    if (enabler->send_service_request(endpoint, json, requestId) == false)
+    if (enablerP->send_service_request(endpoint, json, requestId) == false)
     {
         //
         // The two ordinary reasons, and they are worth telling apart in the
@@ -2602,7 +2640,9 @@ int serviceInvokeTracked(const char* endpoint, const char* json, uint64_t token)
     if ((endpoint == nullptr) || (json == nullptr) || (token == 0))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
     std::lock_guard<std::recursive_mutex> guard(trackedMutex);
@@ -2622,7 +2662,7 @@ int serviceInvokeTracked(const char* endpoint, const char* json, uint64_t token)
 
     uint64_t requestId = 0;
 
-    if (enabler->send_service_request(endpoint, json, requestId) == false)
+    if (enablerP->send_service_request(endpoint, json, requestId) == false)
     {
         COR_W("dds: could not send a request to service '%s' - no server, or the payload does not fit '%s'",
               endpoint, json);
@@ -2655,14 +2695,16 @@ int actionGoalSend(const char* endpoint, const char* json, uint64_t token)
     if ((endpoint == nullptr) || (json == nullptr) || (token == 0))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
     std::lock_guard<std::mutex> guard(goalMutex);
 
     eprosima::ddsenabler::participants::UUID uuid;
 
-    if (enabler->send_action_goal(endpoint, json, uuid) == false)
+    if (enablerP->send_action_goal(endpoint, json, uuid) == false)
     {
         COR_W("dds: could not send a goal to action '%s' - no server, or the goal does not fit its type", endpoint);
         return BRIDGE_ERR;
@@ -2691,7 +2733,9 @@ int actionGoalSend(const char* endpoint, const char* json, uint64_t token)
 //
 int actionGoalCancel(const char* endpoint, uint64_t token)
 {
-    if ((endpoint == nullptr) || (enabler == nullptr))
+    EnablerP enablerP = enablerGet();
+
+    if ((endpoint == nullptr) || (enablerP == nullptr))
         return BRIDGE_BAD_INPUT;
 
     std::lock_guard<std::mutex> guard(goalMutex);
@@ -2717,7 +2761,7 @@ int actionGoalCancel(const char* endpoint, uint64_t token)
         c++;
     }
 
-    if (enabler->cancel_action_goal(endpoint, uuid) == false)
+    if (enablerP->cancel_action_goal(endpoint, uuid) == false)
     {
         COR_W("dds: could not send the cancellation of goal %s on '%s'", text.c_str(), endpoint);
         return BRIDGE_ERR;
@@ -2739,7 +2783,9 @@ static int serviceServe(const char* endpoint, BridgeServiceRequestFunc handler)
     if ((endpoint == nullptr) || (handler == nullptr))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
     BridgeServiceRequestFunc before = nullptr;         // who serves it already - the Enabler then refuses
@@ -2763,7 +2809,7 @@ static int serviceServe(const char* endpoint, BridgeServiceRequestFunc handler)
         served[endpoint] = handler;
     }
 
-    if (enabler->announce_service(endpoint) == false)
+    if (enablerP->announce_service(endpoint) == false)
     {
         std::lock_guard<std::mutex> guard(serviceMutex);
 
@@ -2799,8 +2845,10 @@ static int serviceUnserve(const char* endpoint)
             return BRIDGE_NOT_FOUND;
     }
 
-    if (enabler != nullptr)
-        enabler->revoke_service(endpoint);
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP != nullptr)
+        enablerP->revoke_service(endpoint);
 
     return BRIDGE_OK;
 }
@@ -2816,10 +2864,12 @@ static int serviceReply(const char* endpoint, uint64_t requestId, const char* js
     if ((endpoint == nullptr) || (json == nullptr))
         return BRIDGE_BAD_INPUT;
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
         return BRIDGE_ERR;
 
-    if (enabler->send_service_reply(endpoint, json, requestId) == false)
+    if (enablerP->send_service_reply(endpoint, json, requestId) == false)
     {
         COR_W("dds: could not reply to request %llu on service '%s' - answered already, or never asked",
               (unsigned long long) requestId, endpoint);
@@ -2952,7 +3002,9 @@ int inventory(const char* from, int depth, int timeoutMs, char** jsonP, char* er
         return BRIDGE_NOT_FOUND;
     }
 
-    if (enabler == nullptr)
+    EnablerP enablerP = enablerGet();
+
+    if (enablerP == nullptr)
     {
         snprintf(errBuf, errBufLen, "the DDS Enabler is not running");
         return BRIDGE_ERR;
