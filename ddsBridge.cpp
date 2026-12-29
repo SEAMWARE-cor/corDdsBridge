@@ -1090,7 +1090,9 @@ static void replyDeliver(const char* serviceName, const char* json, uint64_t req
     // ABI 7: the request it answers goes along - "request" beside "reply", in
     // one write, as Orion-LD shows a service call
     //
-    if ((broker->abiVersion >= 7) && (broker->replyExchangeIn != nullptr) && (sentTake(requestId, sent) == true))
+    bool        known = sentTake(requestId, sent);     // taken whether the host can show it or not
+
+    if ((known == true) && (broker->abiVersion >= 7) && (broker->replyExchangeIn != nullptr))
     {
         EnvelopeInfo requestInfo;
         requestInfo.dataType = sent.requestType;
